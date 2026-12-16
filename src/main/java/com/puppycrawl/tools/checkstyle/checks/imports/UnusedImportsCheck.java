@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -117,6 +118,24 @@ public class UnusedImportsCheck extends AbstractJavadocCheck {
     /** Pattern for a valid Java identifier (parameter name). */
     private static final Pattern PARAM_NAME_PATTERN =
             Pattern.compile("[a-zA-Z_$][a-zA-Z0-9_$]*");
+
+    /** Java reference in a Markdown shortcut or full reference link. */
+    private static final Pattern MARKDOWN_LINK = Pattern.compile(
+            "(?<![!\\\\])\\[([^]\\r\\n]+)](?:\\[([^]\\r\\n]+)]|(\\(.*?\\)))?");
+
+    /** Identifier at the start of a Java reference. */
+    private static final Pattern JAVA_REFERENCE = Pattern.compile(
+            "\\p{javaJavaIdentifierStart}\\p{javaJavaIdentifierPart}*(?=[.#(\\s]|$)");
+
+    /** Markdown link definition at the beginning of a line. */
+    private static final Pattern LINK_DEFINITION = Pattern.compile("^ {0,3}\\[([^]]+)]:\\s*\\S");
+
+    /** Inline code spans are not Java references. */
+    private static final Pattern CODE_SPAN = Pattern.compile("(`+).*?\\1");
+
+    /** Javadoc block tags that can contain Java references. */
+    private static final Pattern REFERENCE_TAG = Pattern.compile(
+            "^ {0,3}@(?:see|throws|exception)\\s+(\\S+)");
 
     /** Set of the imports. */
     private final Set<FullIdent> imports = new HashSet<>();
@@ -226,6 +245,7 @@ public class UnusedImportsCheck extends AbstractJavadocCheck {
             TokenTypes.SLIST,
             // Javadoc
             TokenTypes.BLOCK_COMMENT_BEGIN,
+            TokenTypes.SINGLE_LINE_COMMENT,
         };
     }
 
@@ -239,6 +259,11 @@ public class UnusedImportsCheck extends AbstractJavadocCheck {
             case TokenTypes.BLOCK_COMMENT_BEGIN -> {
                 if (processJavadoc) {
                     super.visitToken(ast);
+                }
+            }
+            case TokenTypes.SINGLE_LINE_COMMENT -> {
+                if (processJavadoc && isMarkdownStart(ast) && isMarkdownOnDeclaration(ast)) {
+                    processMarkdownComment(ast.getLineNo() - 1);
                 }
             }
             default -> throw new IllegalArgumentException("Unknown token type " + ast);
@@ -399,6 +424,144 @@ public class UnusedImportsCheck extends AbstractJavadocCheck {
                 JavadocUtil.findFirstToken(ast, JavadocCommentsTokenTypes.IDENTIFIER);
         if (ident != null) {
             currentFrame.addReferencedType(ident.getText());
+        }
+    }
+
+    /**
+     * Checks whether a single-line comment starts a Markdown documentation comment.
+     *
+     * @param ast the single-line comment
+     * @return whether this is the first line of a Markdown comment
+     */
+    private boolean isMarkdownStart(DetailAST ast) {
+        final int line = ast.getLineNo() - 1;
+        return ast.getFirstChild().getText().startsWith("/")
+                && getLine(line).substring(0, ast.getColumnNo()).isBlank()
+                && (line == 0 || !getLine(line - 1).stripLeading().startsWith("///"));
+    }
+
+    /**
+     * Checks the position of the last line of a Markdown documentation comment.
+     *
+     * @param ast first comment node
+     * @return whether the comment is attached to a declaration
+     */
+    private static boolean isMarkdownOnDeclaration(DetailAST ast) {
+        DetailAST last = ast;
+        DetailAST next = ast.getNextSibling();
+        while (next != null && next.getType() == TokenTypes.SINGLE_LINE_COMMENT
+                && next.getLineNo() == last.getLineNo() + 1
+                && next.getFirstChild().getText().startsWith("/")) {
+            last = next;
+            next = next.getNextSibling();
+        }
+        return JavadocUtil.isCorrectJavadocPosition(last);
+    }
+
+    /**
+     * Collects references from consecutive Markdown documentation lines.
+     *
+     * @param start zero-based index of the first line
+     */
+    private void processMarkdownComment(int start) {
+        final List<String> lines = new ArrayList<>();
+        final String[] source = getLines();
+        for (int index = start; index < source.length; index++) {
+            final String line = source[index].stripLeading();
+            if (!line.startsWith("///")) {
+                break;
+            }
+            String content = line.substring(3);
+            if (content.startsWith(" ")) {
+                content = content.substring(1);
+            }
+            lines.add(content);
+        }
+
+        final List<String> proseLines = markdownProseLines(lines);
+        final Set<String> definitions = new HashSet<>();
+        for (String line : proseLines) {
+            final Matcher definition = LINK_DEFINITION.matcher(line);
+            if (definition.find()) {
+                definitions.add(definition.group(1).toLowerCase(Locale.ROOT));
+            }
+        }
+        for (String line : proseLines) {
+            if (!LINK_DEFINITION.matcher(line).find()) {
+                processMarkdownReferences(CODE_SPAN.matcher(line).replaceAll(""), definitions);
+            }
+        }
+    }
+
+    /**
+     * Removes fenced and indented code blocks from Markdown lines.
+     *
+     * @param lines documentation lines
+     * @return lines outside code blocks
+     */
+    private static List<String> markdownProseLines(List<String> lines) {
+        final List<String> result = new ArrayList<>();
+        String fence = null;
+        for (String line : lines) {
+            final String stripped = line.stripLeading();
+            final int indentation = line.length() - stripped.length();
+            if (fence != null) {
+                int length = 0;
+                while (length < stripped.length() && stripped.charAt(length) == fence.charAt(0)) {
+                    length++;
+                }
+                if (indentation < 4 && length >= fence.length()
+                        && stripped.substring(length).isBlank()) {
+                    fence = null;
+                }
+            }
+            else if (indentation < 4 && (stripped.startsWith("```")
+                    || stripped.startsWith("~~~"))) {
+                final char marker = stripped.charAt(0);
+                int length = 0;
+                while (length < stripped.length() && stripped.charAt(length) == marker) {
+                    length++;
+                }
+                fence = stripped.substring(0, length);
+            }
+            else if (indentation < 4) {
+                result.add(line);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Records Java references in Markdown links and Javadoc block tags.
+     *
+     * @param line a line outside a code block
+     * @param definitions labels defined as Markdown links
+     */
+    private void processMarkdownReferences(String line, Set<String> definitions) {
+        final Matcher links = MARKDOWN_LINK.matcher(line);
+        while (links.find()) {
+            if (links.group(3) == null) {
+                final String reference = links.group(2) == null ? links.group(1) : links.group(2);
+                if (!definitions.contains(reference.toLowerCase(Locale.ROOT))) {
+                    addMarkdownReference(reference);
+                }
+            }
+        }
+        final Matcher tag = REFERENCE_TAG.matcher(line);
+        if (tag.find()) {
+            addMarkdownReference(tag.group(1));
+        }
+    }
+
+    /**
+     * Records the top-level identifier of a Java reference.
+     *
+     * @param reference reference text
+     */
+    private void addMarkdownReference(String reference) {
+        final Matcher identifier = JAVA_REFERENCE.matcher(reference);
+        if (identifier.lookingAt()) {
+            currentFrame.addReferencedType(identifier.group());
         }
     }
 

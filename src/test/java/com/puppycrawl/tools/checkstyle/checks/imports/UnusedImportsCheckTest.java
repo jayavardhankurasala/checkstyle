@@ -43,6 +43,18 @@ public class UnusedImportsCheckTest extends AbstractModuleTestSupport {
     }
 
     @Test
+    public void testMarkdownDocumentation() throws Exception {
+        final String[] expected = {
+            "11:8: " + getCheckMessage(MSG_KEY, "java.util.ArrayList"),
+            "13:8: " + getCheckMessage(MSG_KEY, "java.util.Date"),
+            "14:8: " + getCheckMessage(MSG_KEY, "java.util.HashMap"),
+            "17:8: " + getCheckMessage(MSG_KEY, "java.util.Queue"),
+            "18:8: " + getCheckMessage(MSG_KEY, "java.util.Set"),
+        };
+        verifyWithInlineConfigParser(getPath("InputUnusedImportsMarkdown.java"), expected);
+    }
+
+    @Test
     public void testReferencedStateIsCleared() throws Exception {
         final String inputWithoutWarnings = getPath("InputUnusedImportsWithoutWarnings.java");
         final String inputWithWarnings = getPath("InputUnusedImportsCheckClearState.java");
@@ -218,6 +230,7 @@ public class UnusedImportsCheckTest extends AbstractModuleTestSupport {
             TokenTypes.OBJBLOCK,
             TokenTypes.SLIST,
             TokenTypes.BLOCK_COMMENT_BEGIN,
+            TokenTypes.SINGLE_LINE_COMMENT,
         };
 
         assertWithMessage("Default required tokens are invalid")
@@ -242,6 +255,7 @@ public class UnusedImportsCheckTest extends AbstractModuleTestSupport {
             TokenTypes.OBJBLOCK,
             TokenTypes.SLIST,
             TokenTypes.BLOCK_COMMENT_BEGIN,
+            TokenTypes.SINGLE_LINE_COMMENT,
         };
 
         assertWithMessage("Default acceptable tokens are invalid")
